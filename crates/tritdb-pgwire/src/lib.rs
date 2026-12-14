@@ -32,8 +32,6 @@ use x509_cert::ext::pkix::CrlReason;
 const PROTOCOL_V3: i32 = 196_608;
 /// Default limit on concurrently served connections (`0` disables the limit).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
-/// Maximum time a client may leave a connection read idle.
-pub const DEFAULT_CONNECTION_READ_TIMEOUT_MS: u64 = 30_000;
 /// Default milliseconds a connection waits for the shared engine lock.
 pub const DEFAULT_ENGINE_LOCK_TIMEOUT_MS: u64 = 30_000;
 /// Upper bound on the SQL text produced by `Bind` parameter substitution.
@@ -1287,11 +1285,13 @@ pub fn serve_with_options(
                 continue;
             }
         };
+        let deadline = Instant::now() + Duration::from_secs(30);
         let current = active.fetch_add(1, Ordering::AcqRel) + 1;
         if options.max_connections != 0 && current > options.max_connections {
             active.fetch_sub(1, Ordering::AcqRel);
             eprintln!(
-                "pgwire: refusing a connection: {} of {} slots are in use",
+                "pgwire: refusing {:?}: {} of {} slots are in use",
+                stream.peer_addr().ok(),
                 current - 1,
                 options.max_connections
             );
@@ -1304,7 +1304,7 @@ pub fn serve_with_options(
         let tls = tls.clone();
         std::thread::spawn(move || {
             let _slot = slot;
-            if let Err(error) = handle_connection(engine, stream, options, tls) {
+            if let Err(error) = handle_connection(engine, stream, options, tls, deadline) {
                 eprintln!("pgwire: {error}");
             }
         });
@@ -1366,25 +1366,75 @@ fn acquire_engine<'a>(
     }
 }
 
+// Keep the deadline below rustls so partial TLS records share the same budget.
+struct StartupSocket<'a> {
+    socket: &'a TcpStream,
+    deadline: &'a std::cell::Cell<Option<Instant>>,
+}
+
+impl StartupSocket<'_> {
+    fn remaining(&self) -> std::io::Result<Option<Duration>> {
+        let Some(end) = self.deadline.get() else {
+            return Ok(None);
+        };
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(Some(left))
+    }
+
+    fn finish(&self) -> std::io::Result<()> {
+        self.remaining()?;
+        self.socket.set_read_timeout(None)?;
+        self.socket.set_write_timeout(None)?;
+        self.deadline.set(None);
+        Ok(())
+    }
+}
+
+impl Read for StartupSocket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(left) = self.remaining()? {
+            self.socket.set_read_timeout(Some(left))?;
+        }
+        self.socket.read(buf)
+    }
+}
+
+impl Write for StartupSocket<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(left) = self.remaining()? {
+            self.socket.set_write_timeout(Some(left))?;
+        }
+        self.socket.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+
 fn handle_connection(
     engine: Arc<Mutex<SqlEngine>>,
-    mut stream: TcpStream,
+    socket: TcpStream,
     options: Arc<ServerOptions>,
     tls: Option<Arc<TlsReloader>>,
+    deadline: Instant,
 ) -> Result<(), PgError> {
-    // A connection occupies a slot before its startup packet and credentials
-    // can be inspected. Bound reads so silent or partial clients cannot hold
-    // every slot forever.
-    stream.set_read_timeout(Some(Duration::from_millis(
-        DEFAULT_CONNECTION_READ_TIMEOUT_MS,
-    )))?;
     // Postgres-style clients send one small message per round trip; leaving
     // Nagle on makes every response wait for the peer's delayed ACK (~40 ms on
     // Linux). Disable it per connection.
-    stream.set_nodelay(true)?;
+    socket.set_nodelay(true)?;
+    let budget = std::cell::Cell::new(Some(deadline));
+    let startup = || StartupSocket {
+        socket: &socket,
+        deadline: &budget,
+    };
+    let mut stream = startup();
 
     let user: Option<String>;
-    let mut conn: Box<dyn ReadWrite> = match read_startup(&mut stream)? {
+    let mut conn: Box<dyn ReadWrite + '_> = match read_startup(&mut stream)? {
         Startup::Closed => return Ok(()),
         Startup::Plain { user: name } => {
             user = name;
@@ -1436,6 +1486,7 @@ fn handle_connection(
 
     let stream: &mut dyn ReadWrite = conn.as_mut();
     authenticate(stream, &options.auth, user.as_deref())?;
+    startup().finish()?;
     // A few ParameterStatus values that clients expect.
     write_parameter(stream, "server_version", "14.0")?;
     write_parameter(stream, "server_encoding", "UTF8")?;
@@ -3868,6 +3919,32 @@ fn command_tag(message: &str) -> String {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn startup_budget_expires_and_is_cleared_for_sessions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let deadline = std::cell::Cell::new(Some(Instant::now()));
+        let mut stream = StartupSocket {
+            socket: &socket,
+            deadline: &deadline,
+        };
+        client.write_all(b"x").unwrap();
+        let mut byte = [0];
+        let err = stream.read_exact(&mut byte).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(stream.write_all(b"x").is_err());
+        deadline.set(Some(Instant::now() + Duration::from_secs(5)));
+        stream.read_exact(&mut byte).unwrap();
+        stream.write_all(&byte).unwrap();
+        assert!(socket.read_timeout().unwrap().is_some());
+        assert!(socket.write_timeout().unwrap().is_some());
+        stream.finish().unwrap();
+        assert_eq!(deadline.get(), None);
+        assert_eq!(socket.read_timeout().unwrap(), None);
+        assert_eq!(socket.write_timeout().unwrap(), None);
+    }
 
     #[test]
     fn random_csv_lines_never_panic() {
