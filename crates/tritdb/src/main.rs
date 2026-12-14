@@ -108,7 +108,7 @@ fn print_help() {
     outln!("      [--error-format text|json]");
     outln!("  serve --db sql.db [--listen 127.0.0.1:5432]");
     outln!(
-        "        [--auth trust|password|md5|scram-sha-256 --password <pwd>|--password-file <file>]"
+        "        [--auth scram-sha-256|password|md5|trust] [--password <pwd>|--password-file <file>]"
     );
     outln!("        [--tls-cert <cert.pem> --tls-key <key.pem> [--require-tls]]");
     outln!("        [--tls-client-ca <ca.pem> [--tls-client-revoked <file>] [--tls-client-ocsp <der>] [--tls-client-ocsp-url <http(s)://...>] [--tls-client-ocsp-ca <pem>] [--tls-client-ocsp-allow-hold]]");
@@ -1774,10 +1774,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "use either --password/--password-file or --scram-verifier-file, not both".to_string(),
         );
     }
-    let auth = match arg_value(args, "--auth")
-        .unwrap_or_else(|| "trust".to_string())
-        .as_str()
-    {
+    let auth_mode = arg_value(args, "--auth").unwrap_or_else(|| "scram-sha-256".to_string());
+    let auth = match auth_mode.as_str() {
         "trust" => tritdb_pgwire::AuthMode::Trust,
         mode @ ("password" | "md5" | "scram-sha-256" | "scram") => {
             if let Some(path) = &scram_verifier_file {
@@ -1913,7 +1911,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let listener =
         std::net::TcpListener::bind(&listen).map_err(|error| format!("bind {listen}: {error}"))?;
     let local = listener.local_addr().map_err(|error| error.to_string())?;
-    outln!("listening={local} db={db}");
+    options
+        .validate_listener(&listener)
+        .map_err(|e| e.to_string())?;
+    outln!("listening={local} db={db} auth={auth_mode}");
     tritdb_pgwire::serve_with_options(
         std::path::PathBuf::from(db),
         listener,
