@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 36862)
-Total output lines: 4079
-
 #![forbid(unsafe_code)]
 //! Minimal PostgreSQL wire protocol (v3) server for trit-db.
 //!
@@ -34,7 +31,9 @@ use x509_cert::ext::pkix::CrlReason;
 
 const PROTOCOL_V3: i32 = 196_608;
 /// Default limit on concurrently served connections (`0` disables the limit).
-pub const DEFAULT_MAX_CONNECTIONS: usize = 64;\n/// Maximum time a client may leave a connection read idle.\npub const DEFAULT_CONNECTION_READ_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+/// Maximum time a client may leave a connection read idle.
+pub const DEFAULT_CONNECTION_READ_TIMEOUT_MS: u64 = 30_000;
 /// Default milliseconds a connection waits for the shared engine lock.
 pub const DEFAULT_ENGINE_LOCK_TIMEOUT_MS: u64 = 30_000;
 /// Upper bound on the SQL text produced by `Bind` parameter substitution.
@@ -1373,6 +1372,12 @@ fn handle_connection(
     options: Arc<ServerOptions>,
     tls: Option<Arc<TlsReloader>>,
 ) -> Result<(), PgError> {
+    // A connection occupies a slot before its startup packet and credentials
+    // can be inspected. Bound reads so silent or partial clients cannot hold
+    // every slot forever.
+    stream.set_read_timeout(Some(Duration::from_millis(
+        DEFAULT_CONNECTION_READ_TIMEOUT_MS,
+    )))?;
     // Postgres-style clients send one small message per round trip; leaving
     // Nagle on makes every response wait for the peer's delayed ACK (~40 ms on
     // Linux). Disable it per connection.
@@ -1522,7 +1527,810 @@ fn read_startup(stream: &mut dyn ReadWrite) -> Result<Startup, PgError> {
 }
 
 /// Reads one backend message, returning `None` on clean EOF.
-fn read_message(stream: &mut dyn ReadWrite) -> Result<Option<(u8…6862 tokens truncated…tr(&copy_literal_value(value.as_deref(), types[index]));
+fn read_message(stream: &mut dyn ReadWrite) -> Result<Option<(u8, Vec<u8>)>, PgError> {
+    let mut kind = [0u8; 1];
+    if stream.read_exact(&mut kind).is_err() {
+        return Ok(None);
+    }
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = i32::from_be_bytes(length);
+    if !(4..=16_000_000).contains(&length) {
+        return Err(PgError::Protocol(format!("bad message length {length}")));
+    }
+    let mut payload = vec![0u8; (length - 4) as usize];
+    stream.read_exact(&mut payload)?;
+    Ok(Some((kind[0], payload)))
+}
+
+fn write_message(stream: &mut dyn ReadWrite, kind: u8, payload: &[u8]) -> Result<(), PgError> {
+    let length = (payload.len() as i32) + 4;
+    stream.write_all(&[kind])?;
+    stream.write_all(&length.to_be_bytes())?;
+    stream.write_all(payload)?;
+    Ok(())
+}
+
+fn write_parameter(stream: &mut dyn ReadWrite, key: &str, value: &str) -> Result<(), PgError> {
+    let mut payload = Vec::with_capacity(key.len() + value.len() + 2);
+    payload.extend_from_slice(key.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(value.as_bytes());
+    payload.push(0);
+    write_message(stream, b'S', &payload)
+}
+
+/// Connection-level transaction state used by `ReadyForQuery`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TxStatus {
+    Idle,
+    InTransaction,
+    Failed,
+}
+
+impl TxStatus {
+    fn byte(self) -> u8 {
+        match self {
+            TxStatus::Idle => b'I',
+            TxStatus::InTransaction => b'T',
+            TxStatus::Failed => b'E',
+        }
+    }
+}
+
+enum TxCommand {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+fn transaction_command(sql: &str) -> Option<TxCommand> {
+    let normalized = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "begin" | "start transaction" => Some(TxCommand::Begin),
+        "commit" | "end" => Some(TxCommand::Commit),
+        "rollback" | "abort" => Some(TxCommand::Rollback),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CopyDirection {
+    In,
+    Out,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyFormat {
+    Text,
+    Csv,
+    Binary,
+}
+
+#[derive(Clone)]
+struct CopyOptions {
+    format: CopyFormat,
+    delimiter: u8,
+    null: String,
+    header: bool,
+    quote: u8,
+    escape: u8,
+    force_null: Vec<String>,
+    force_not_null: Vec<String>,
+    encoding: String,
+}
+
+impl CopyOptions {
+    fn defaults(format: CopyFormat) -> Self {
+        match format {
+            CopyFormat::Csv => Self {
+                format,
+                delimiter: b',',
+                null: String::new(),
+                header: false,
+                quote: b'"',
+                escape: b'"',
+                force_null: Vec::new(),
+                force_not_null: Vec::new(),
+                encoding: "UTF8".to_string(),
+            },
+            _ => Self {
+                format,
+                delimiter: b'\t',
+                null: "\\N".to_string(),
+                header: false,
+                quote: b'"',
+                escape: b'"',
+                force_null: Vec::new(),
+                force_not_null: Vec::new(),
+                encoding: "UTF8".to_string(),
+            },
+        }
+    }
+}
+
+fn split_copy_options(inner: &str) -> Vec<(String, String)> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    let mut depth = 0usize;
+    for character in inner.chars() {
+        match character {
+            '\'' => {
+                in_quote = !in_quote;
+                current.push(character);
+            }
+            '(' if !in_quote => {
+                depth += 1;
+                current.push(character);
+            }
+            ')' if !in_quote => {
+                depth = depth.saturating_sub(1);
+                current.push(character);
+            }
+            ',' if !in_quote && depth == 0 => {
+                items.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.trim().is_empty() {
+        items.push(current.trim().to_string());
+    }
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let mut parts = item.splitn(2, char::is_whitespace);
+            let key = parts.next()?.to_ascii_uppercase();
+            let value = parts
+                .next()
+                .map(|value| value.trim().to_string())
+                .unwrap_or_else(|| "true".to_string());
+            Some((key, value))
+        })
+        .collect()
+}
+
+fn copy_option_value(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        value[1..value.len() - 1].replace("''", "'")
+    } else {
+        value.to_string()
+    }
+}
+
+fn copy_option_columns(value: &str) -> Vec<String> {
+    let value = copy_option_value(value);
+    let value = value.trim().trim_start_matches('(').trim_end_matches(')');
+    if value == "*" {
+        return vec!["*".to_string()];
+    }
+    value
+        .split(',')
+        .map(|column| column.trim().trim_matches('"').to_ascii_lowercase())
+        .filter(|column| !column.is_empty())
+        .collect()
+}
+
+/// Maps a PostgreSQL encoding name to the matching WHATWG codec.
+///
+/// `LATIN1` is deliberately not routed through here: WHATWG labels
+/// `iso-8859-1` as an alias of windows-1252, while PostgreSQL's `LATIN1`
+/// really is ISO-8859-1, so that one keeps its byte-for-byte path.
+fn copy_encoding_codec(encoding: &str) -> Option<&'static encoding_rs::Encoding> {
+    let label = match encoding
+        .to_ascii_uppercase()
+        .replace(['-', '_'], "")
+        .as_str()
+    {
+        "LATIN2" => "iso-8859-2",
+        "LATIN3" => "iso-8859-3",
+        "LATIN4" => "iso-8859-4",
+        "LATIN5" => "iso-8859-9",
+        "LATIN6" => "iso-8859-10",
+        "LATIN7" => "iso-8859-13",
+        "LATIN8" => "iso-8859-14",
+        "LATIN9" => "iso-8859-15",
+        "LATIN10" => "iso-8859-16",
+        "ISO88592" => "iso-8859-2",
+        "ISO88593" => "iso-8859-3",
+        "ISO88594" => "iso-8859-4",
+        "ISO88595" => "iso-8859-5",
+        "ISO88596" => "iso-8859-6",
+        "ISO88597" => "iso-8859-7",
+        "ISO88598" => "iso-8859-8",
+        "ISO88599" => "iso-8859-9",
+        "ISO885910" => "iso-8859-10",
+        "ISO885913" => "iso-8859-13",
+        "ISO885914" => "iso-8859-14",
+        "ISO885915" => "iso-8859-15",
+        "ISO885916" => "iso-8859-16",
+        "WIN1250" | "CP1250" => "windows-1250",
+        "WIN1251" | "CP1251" => "windows-1251",
+        "WIN1252" | "CP1252" => "windows-1252",
+        "WIN1253" | "CP1253" => "windows-1253",
+        "WIN1254" | "CP1254" => "windows-1254",
+        "WIN1255" | "CP1255" => "windows-1255",
+        "WIN1256" | "CP1256" => "windows-1256",
+        "WIN1257" | "CP1257" => "windows-1257",
+        "WIN1258" | "CP1258" => "windows-1258",
+        "WIN866" | "CP866" => "ibm866",
+        "WIN874" | "CP874" => "windows-874",
+        "KOI8R" => "koi8-r",
+        "KOI8U" => "koi8-u",
+        "SJIS" => "shift_jis",
+        "BIG5" => "big5",
+        "EUCJP" => "euc-jp",
+        "EUCKR" | "UHC" => "euc-kr",
+        "EUCCN" | "GBK" => "gbk",
+        "GB18030" => "gb18030",
+        _ => return None,
+    };
+    encoding_rs::Encoding::for_label(label.as_bytes())
+}
+
+fn copy_encoding_supported(encoding: &str) -> bool {
+    let normalized = encoding.to_ascii_uppercase().replace(['-', '_'], "");
+    matches!(
+        normalized.as_str(),
+        "UTF8" | "LATIN1" | "ISO88591" | "ASCII" | "UTF16LE" | "UTF16BE"
+    ) || copy_encoding_codec(encoding).is_some()
+}
+
+/// Decodes one COPY line using the declared encoding.
+///
+/// Invalid or incomplete byte sequences are an error, not a silent
+/// replacement: a truncated UTF-16 unit or a broken multi-byte character used
+/// to be dropped, quietly corrupting the row and shifting later fields.
+fn decode_copy_line(bytes: &[u8], encoding: &str) -> Result<String, String> {
+    let normalized = encoding.to_ascii_uppercase().replace(['-', '_'], "");
+    match normalized.as_str() {
+        "LATIN1" | "ISO88591" => Ok(bytes.iter().map(|byte| *byte as char).collect()),
+        "ASCII" => {
+            if bytes.iter().any(|byte| *byte >= 0x80) {
+                return Err("COPY data is not valid ASCII".to_string());
+            }
+            Ok(bytes.iter().map(|byte| *byte as char).collect())
+        }
+        "UTF16LE" => decode_utf16(bytes, true),
+        "UTF16BE" => decode_utf16(bytes, false),
+        _ => match copy_encoding_codec(encoding) {
+            Some(codec) => {
+                let (text, had_errors) = codec.decode_without_bom_handling(bytes);
+                if had_errors {
+                    Err(format!("COPY data is not valid {encoding}"))
+                } else {
+                    Ok(text.into_owned())
+                }
+            }
+            None => String::from_utf8(bytes.to_vec())
+                .map_err(|_| format!("COPY data is not valid {encoding}")),
+        },
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err("COPY data has an incomplete UTF-16 code unit".to_string());
+    }
+    let units: Vec<u16> = chunks
+        .iter()
+        .map(|chunk| {
+            if little_endian {
+                u16::from_le_bytes([chunk[0], chunk[1]])
+            } else {
+                u16::from_be_bytes([chunk[0], chunk[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).map_err(|_| "COPY data has an unpaired UTF-16 surrogate".to_string())
+}
+
+/// Encodes one COPY line as UTF-8 into the declared encoding.
+///
+/// PostgreSQL refuses to write characters the target encoding cannot
+/// represent, so an unrepresentable character is an error rather than a
+/// substitution.
+fn encode_copy_line(text: &str, encoding: &str) -> Result<Vec<u8>, String> {
+    let normalized = encoding.to_ascii_uppercase().replace(['-', '_'], "");
+    match normalized.as_str() {
+        "LATIN1" | "ISO88591" => {
+            let mut out = Vec::with_capacity(text.len());
+            for character in text.chars() {
+                let code = character as u32;
+                if code > 0xFF {
+                    return Err(format!(
+                        "character U+{code:04X} has no equivalent in encoding {encoding}"
+                    ));
+                }
+                out.push(code as u8);
+            }
+            Ok(out)
+        }
+        "ASCII" => {
+            let mut out = Vec::with_capacity(text.len());
+            for character in text.chars() {
+                let code = character as u32;
+                if code >= 0x80 {
+                    return Err(format!(
+                        "character U+{code:04X} has no equivalent in encoding {encoding}"
+                    ));
+                }
+                out.push(code as u8);
+            }
+            Ok(out)
+        }
+        "UTF16LE" => Ok(encode_utf16(text, true)),
+        "UTF16BE" => Ok(encode_utf16(text, false)),
+        _ => match copy_encoding_codec(encoding) {
+            Some(codec) => {
+                let (bytes, _, had_errors) = codec.encode(text);
+                if had_errors {
+                    return Err(format!(
+                        "characters have no equivalent in encoding {encoding}"
+                    ));
+                }
+                Ok(bytes.into_owned())
+            }
+            None => Ok(text.as_bytes().to_vec()),
+        },
+    }
+}
+
+fn encode_utf16(text: &str, little_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        let bytes = if little_endian {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        };
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+fn copy_option_byte(value: &str, default: u8) -> u8 {
+    copy_option_value(value)
+        .as_bytes()
+        .first()
+        .copied()
+        .unwrap_or(default)
+}
+
+/// Parses the `(FORMAT csv, HEADER true, DELIMITER ';', NULL 'NULL', ...)`
+/// clause that follows `FROM STDIN` / `TO STDOUT`.
+fn parse_copy_options(tail: &str) -> CopyOptions {
+    let (Some(open), Some(close)) = (tail.find('('), tail.rfind(')')) else {
+        return CopyOptions::defaults(CopyFormat::Text);
+    };
+    if close <= open {
+        return CopyOptions::defaults(CopyFormat::Text);
+    }
+    let pairs = split_copy_options(&tail[open + 1..close]);
+    let format = pairs
+        .iter()
+        .find(|(key, _)| key == "FORMAT")
+        .map(
+            |(_, value)| match copy_option_value(value).to_ascii_lowercase().as_str() {
+                "csv" => CopyFormat::Csv,
+                "binary" => CopyFormat::Binary,
+                _ => CopyFormat::Text,
+            },
+        )
+        .unwrap_or(CopyFormat::Text);
+    let mut options = CopyOptions::defaults(format);
+    for (key, value) in pairs {
+        match key.as_str() {
+            "FORMAT" => {}
+            "HEADER" => {
+                let value = copy_option_value(&value).to_ascii_lowercase();
+                options.header = !matches!(value.as_str(), "false" | "off" | "0");
+            }
+            "DELIMITER" => options.delimiter = copy_option_byte(&value, options.delimiter),
+            "NULL" => options.null = copy_option_value(&value),
+            "QUOTE" => options.quote = copy_option_byte(&value, options.quote),
+            "ESCAPE" => options.escape = copy_option_byte(&value, options.escape),
+            "FORCE_NULL" => options.force_null = copy_option_columns(&value),
+            "FORCE_NOT_NULL" => options.force_not_null = copy_option_columns(&value),
+            "ENCODING" => options.encoding = copy_option_value(&value),
+            _ => {}
+        }
+    }
+    options
+}
+
+struct CopyPlan {
+    table: String,
+    columns: Option<Vec<String>>,
+    direction: CopyDirection,
+    options: CopyOptions,
+}
+
+/// Recognises `COPY <table> [(<cols>)] FROM STDIN` / `TO STDOUT`.
+fn parse_copy(sql: &str) -> Option<CopyPlan> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("copy") {
+        return None;
+    }
+    let rest = trimmed[4..].trim_start();
+    let upper = rest.to_ascii_uppercase();
+    let (head, direction, tail) = if let Some(at) = upper.rfind(" FROM STDIN") {
+        (&rest[..at], CopyDirection::In, &rest[at..])
+    } else {
+        let at = upper.rfind(" TO STDOUT")?;
+        (&rest[..at], CopyDirection::Out, &rest[at..])
+    };
+    let options = parse_copy_options(tail);
+    let head = head.trim();
+    let (table, columns) = match head.find('(') {
+        Some(open) => {
+            let close = head.rfind(')')?;
+            let table = head[..open].trim().trim_matches('"').to_ascii_lowercase();
+            let columns: Vec<String> = head[open + 1..close]
+                .split(',')
+                .map(|column| column.trim().trim_matches('"').to_ascii_lowercase())
+                .filter(|column| !column.is_empty())
+                .collect();
+            (table, Some(columns))
+        }
+        None => (head.trim().trim_matches('"').to_ascii_lowercase(), None),
+    };
+    if !is_plain_identifier(&table) {
+        return None;
+    }
+    if let Some(columns) = &columns {
+        if columns.iter().any(|column| !is_plain_identifier(column)) {
+            return None;
+        }
+    }
+    Some(CopyPlan {
+        table,
+        columns,
+        direction,
+        options,
+    })
+}
+
+/// Identifier-shaped names only: COPY must never smuggle SQL text.
+fn is_plain_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+}
+
+fn copy_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Unescapes one COPY text-format value (`\\`, `\t`, `\n`, `\r`).
+fn copy_unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn copy_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Builds a SQL literal for one COPY value, using the target column's type.
+fn copy_literal_value(value: Option<&str>, data_type: DataType) -> String {
+    match value {
+        None => "NULL".to_string(),
+        Some(text) => copy_literal(text, data_type),
+    }
+}
+
+fn copy_literal(value: &str, data_type: DataType) -> String {
+    let value = copy_unescape(value);
+    match data_type {
+        // Integer columns accept integers only: `1e999` parses as `f64::INFINITY`
+        // and used to be spliced in verbatim.
+        DataType::Int | DataType::Lukasiewicz => {
+            if value.parse::<i64>().is_ok() {
+                value
+            } else {
+                copy_quote(&value)
+            }
+        }
+        DataType::Nat => {
+            if value.parse::<u64>().is_ok() {
+                value
+            } else {
+                copy_quote(&value)
+            }
+        }
+        DataType::Bool | DataType::Logic | DataType::Belnap => {
+            let lowered = value.to_ascii_lowercase();
+            match lowered.as_str() {
+                "t" | "true" => "TRUE".to_string(),
+                "f" | "false" => "FALSE".to_string(),
+                "both" | "neither" => value.to_ascii_uppercase(),
+                _ => copy_quote(&value),
+            }
+        }
+        DataType::Text => copy_quote(&value),
+    }
+}
+
+fn copy_failed(stream: &mut dyn ReadWrite, message: &str) -> Result<bool, PgError> {
+    write_error(stream, message)?;
+    Ok(false)
+}
+
+/// COPY failure carrying the SQLSTATE and hint of the SQL error.
+fn copy_failed_sql(stream: &mut dyn ReadWrite, error: &SqlError) -> Result<bool, PgError> {
+    write_sql_error(stream, error)?;
+    Ok(false)
+}
+
+fn handle_copy(
+    stream: &mut dyn ReadWrite,
+    engine: &mut SqlEngine,
+    plan: &CopyPlan,
+) -> Result<bool, PgError> {
+    if !copy_encoding_supported(&plan.options.encoding) {
+        return copy_failed(
+            stream,
+            &format!("unsupported COPY encoding {}", plan.options.encoding),
+        );
+    }
+    let Some(schema) = engine.table_schema(&plan.table) else {
+        return copy_failed(stream, &format!("unknown table {}", plan.table));
+    };
+    let columns = match &plan.columns {
+        Some(columns) => columns.clone(),
+        None => schema.iter().map(|(name, _)| name.clone()).collect(),
+    };
+    let mut types = Vec::with_capacity(columns.len());
+    for column in &columns {
+        let Some((_, data_type)) = schema.iter().find(|(name, _)| name == column) else {
+            return copy_failed(stream, &format!("unknown column {column}"));
+        };
+        types.push(*data_type);
+    }
+    match (plan.direction, plan.options.format) {
+        (CopyDirection::In, CopyFormat::Text) => {
+            copy_in(stream, engine, &plan.table, &columns, &types, &plan.options)
+        }
+        (CopyDirection::In, CopyFormat::Csv) => {
+            copy_in_csv(stream, engine, &plan.table, &columns, &types, &plan.options)
+        }
+        (CopyDirection::In, CopyFormat::Binary) => {
+            copy_in_binary(stream, engine, &plan.table, &columns, &types)
+        }
+        (CopyDirection::Out, CopyFormat::Text) => {
+            let Some((table, indices)) = copy_out_source(engine, &plan.table, &columns) else {
+                return copy_failed(stream, &format!("unknown table {}", plan.table));
+            };
+            copy_out(stream, table, &indices, &columns, &plan.options)
+        }
+        (CopyDirection::Out, CopyFormat::Csv) => {
+            let Some((table, indices)) = copy_out_source(engine, &plan.table, &columns) else {
+                return copy_failed(stream, &format!("unknown table {}", plan.table));
+            };
+            copy_out_csv(stream, table, &indices, &columns, &plan.options)
+        }
+        (CopyDirection::Out, CopyFormat::Binary) => {
+            let Some((table, indices)) = copy_out_source(engine, &plan.table, &columns) else {
+                return copy_failed(stream, &format!("unknown table {}", plan.table));
+            };
+            copy_out_binary(stream, table, &indices, &types)
+        }
+    }
+}
+
+/// Resolves the table and column indexes for a streaming COPY OUT.
+fn copy_out_source<'a>(
+    engine: &'a SqlEngine,
+    name: &str,
+    columns: &[String],
+) -> Option<(&'a Table, Vec<usize>)> {
+    let table = engine.copy_source(name)?;
+    let mut indices = Vec::with_capacity(columns.len());
+    for column in columns {
+        indices.push(table.schema.index_of(column)?);
+    }
+    Some((table, indices))
+}
+
+/// Parses one CSV line into fields. An unquoted empty field is `NULL`.
+fn parse_csv_line(line: &str, options: &CopyOptions) -> (Vec<(bool, String)>, bool) {
+    let quote = options.quote as char;
+    let escape = options.escape as char;
+    let delimiter = options.delimiter as char;
+    let mut fields = Vec::new();
+    let mut unterminated = false;
+    let mut chars = line.chars().peekable();
+    loop {
+        let mut field = String::new();
+        let mut quoted = false;
+        if chars.peek() == Some(&quote) {
+            quoted = true;
+            chars.next();
+            let mut closed = false;
+            while let Some(character) = chars.next() {
+                if character == escape && escape == quote {
+                    if chars.peek() == Some(&quote) {
+                        chars.next();
+                        field.push(quote);
+                    } else {
+                        // A lone quote closes the field; `""` above escapes one.
+                        closed = true;
+                        break;
+                    }
+                } else if character == quote {
+                    closed = true;
+                    break;
+                } else {
+                    field.push(character);
+                }
+            }
+            if !closed {
+                unterminated = true;
+            }
+            while matches!(chars.peek(), Some(' ') | Some('\t')) {
+                chars.next();
+            }
+        } else {
+            while let Some(&character) = chars.peek() {
+                if character == delimiter {
+                    break;
+                }
+                field.push(character);
+                chars.next();
+            }
+        }
+        fields.push((quoted, field));
+        if chars.next() != Some(delimiter) {
+            break;
+        }
+    }
+    (fields, unterminated)
+}
+
+fn csv_field(value: Option<&str>, options: &CopyOptions) -> String {
+    match value {
+        None => options.null.clone(),
+        Some(text) => {
+            let quote = options.quote as char;
+            let needs_quote = text.is_empty()
+                || text.contains(options.delimiter as char)
+                || text.contains(quote)
+                || text.contains('\n')
+                || text.contains('\r')
+                || text == options.null;
+            if needs_quote {
+                format!(
+                    "{quote}{}{quote}",
+                    text.replace(quote, &format!("{quote}{quote}"))
+                )
+            } else {
+                text.to_string()
+            }
+        }
+    }
+}
+
+fn copy_in_csv(
+    stream: &mut dyn ReadWrite,
+    engine: &mut SqlEngine,
+    table: &str,
+    columns: &[String],
+    types: &[DataType],
+    options: &CopyOptions,
+) -> Result<bool, PgError> {
+    let mut payload = Vec::with_capacity(3 + columns.len() * 2);
+    payload.push(0);
+    payload.extend_from_slice(&(columns.len() as i16).to_be_bytes());
+    for _ in columns {
+        payload.extend_from_slice(&0i16.to_be_bytes());
+    }
+    write_message(stream, b'G', &payload)?;
+
+    let mut inserted = 0usize;
+    let mut batch = String::new();
+    let mut batched = 0usize;
+    let mut header_pending = options.header;
+    loop {
+        let Some((kind, payload)) = read_message(stream)? else {
+            return Err(PgError::Protocol(
+                "client disconnected during COPY".to_string(),
+            ));
+        };
+        match kind {
+            b'd' => {
+                if header_pending {
+                    header_pending = false;
+                    continue;
+                }
+                let line = match decode_copy_line(&payload, &options.encoding) {
+                    Ok(line) => line,
+                    Err(message) => return copy_failed(stream, &message),
+                };
+                let line = line.trim_end_matches(['\r', '\n']);
+                let (parsed, unterminated) = parse_csv_line(line, options);
+                if unterminated {
+                    return copy_failed(stream, "COPY CSV has an unterminated quoted field");
+                }
+                if parsed.len() != columns.len() {
+                    return copy_failed(
+                        stream,
+                        &format!(
+                            "COPY expected {} columns, got {}",
+                            columns.len(),
+                            parsed.len()
+                        ),
+                    );
+                }
+                let values: Vec<Option<String>> = parsed
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (quoted, field))| {
+                        let column = columns[index].to_ascii_lowercase();
+                        let force_null = options
+                            .force_null
+                            .iter()
+                            .any(|name| name == "*" || name == &column);
+                        let force_not_null = options
+                            .force_not_null
+                            .iter()
+                            .any(|name| name == "*" || name == &column);
+                        if force_not_null && field.is_empty() {
+                            return Some(field);
+                        }
+                        if field == options.null && (force_null || !quoted) {
+                            return None;
+                        }
+                        Some(field)
+                    })
+                    .collect();
+                if batched == 0 {
+                    batch.push_str(&format!(
+                        "INSERT INTO {table} ({}) VALUES ",
+                        columns.join(", ")
+                    ));
+                } else {
+                    batch.push(',');
+                }
+                batch.push('(');
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        batch.push(',');
+                    }
+                    batch.push_str(&copy_literal_value(value.as_deref(), types[index]));
                 }
                 batch.push(')');
                 batched += 1;
