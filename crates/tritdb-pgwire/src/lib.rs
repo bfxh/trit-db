@@ -252,6 +252,16 @@ impl Default for ServerOptions {
 }
 
 impl ServerOptions {
+    /// Restrict passwordless development sessions to loopback interfaces.
+    pub fn validate_listener(&self, listener: &TcpListener) -> Result<(), PgError> {
+        if matches!(self.auth, AuthMode::Trust) && !listener.local_addr()?.ip().is_loopback() {
+            return Err(PgError::Protocol(
+                "--auth trust requires a loopback listener; use --auth scram-sha-256".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// True when both halves of a TLS key pair are configured.
     pub fn tls_enabled(&self) -> bool {
         self.tls_cert.is_some() && self.tls_key.is_some()
@@ -1258,6 +1268,7 @@ pub fn serve_with_options(
     listener: TcpListener,
     options: Arc<ServerOptions>,
 ) -> Result<(), PgError> {
+    options.validate_listener(&listener)?;
     if matches!(options.auth, AuthMode::Password(_))
         && !options.tls_enabled()
         && !options.allow_plaintext_password
