@@ -8,6 +8,7 @@ use crate::error::SqlError;
 use crate::lexer::{Keyword, Lexer, Symbol, Token, TokenKind};
 
 const MAX_EXPR_DEPTH: usize = 64;
+const MAX_STATEMENT_DEPTH: usize = 64;
 
 /// Parses a semicolon-separated SQL script.
 pub fn parse_script(sql: &str) -> Result<Vec<Statement>, SqlError> {
@@ -16,6 +17,7 @@ pub fn parse_script(sql: &str) -> Result<Vec<Statement>, SqlError> {
         tokens,
         pos: 0,
         expr_depth: 0,
+        statement_depth: 0,
         source: sql.to_string(),
     };
     let mut statements = Vec::new();
@@ -45,6 +47,7 @@ pub fn parse_expression(sql: &str) -> Result<Expr, SqlError> {
         tokens,
         pos: 0,
         expr_depth: 0,
+        statement_depth: 0,
         source: sql.to_string(),
     };
     let expr = parser.parse_expr()?;
@@ -58,6 +61,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     expr_depth: usize,
+    statement_depth: usize,
     source: String,
 }
 
@@ -72,6 +76,19 @@ impl Parser {
         self.expr_depth += 1;
         let result = parse(self);
         self.expr_depth -= 1;
+        result
+    }
+
+    fn with_statement_depth<T, F>(&mut self, parse: F) -> Result<T, SqlError>
+    where
+        F: FnOnce(&mut Self) -> Result<T, SqlError>,
+    {
+        if self.statement_depth >= MAX_STATEMENT_DEPTH {
+            return Err(self.error("statement nesting too deep"));
+        }
+        self.statement_depth += 1;
+        let result = parse(self);
+        self.statement_depth -= 1;
         result
     }
 
@@ -240,6 +257,10 @@ impl Parser {
     }
 
     fn parse_with(&mut self) -> Result<Statement, SqlError> {
+        self.with_statement_depth(|parser| parser.parse_with_inner())
+    }
+
+    fn parse_with_inner(&mut self) -> Result<Statement, SqlError> {
         self.expect_keyword(Keyword::With)?;
         let recursive = self.eat_keyword(Keyword::Recursive);
         let mut ctes = Vec::new();
@@ -1881,6 +1902,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_excessive_statement_nesting() {
+        let mut nested = "SELECT 1".to_string();
+        for index in (0..=MAX_STATEMENT_DEPTH).rev() {
+            nested = format!("WITH c{index} AS ({nested}) SELECT 1");
+        }
+
+        let error = parse_script(&nested).expect_err("nested WITH statements must be rejected");
+        assert!(
+            matches!(error, SqlError::Parse { ref message, .. } if message.contains("statement nesting too deep")),
+            "{error:?}"
+        );
+
+        parse_script("WITH c AS (SELECT 1) SELECT 1").expect("modest statement nesting must parse");
+    }
+
+    #[test]
     fn rejects_bad_syntax() {
         assert!(parse_script("SELECT FROM t;").is_err());
         assert!(parse_script("CREATE TABLE t (a);").is_err());
@@ -1940,3 +1977,4 @@ mod tests {
         assert_eq!(outer.table, "b");
     }
 }
+
