@@ -86,7 +86,7 @@ jobs:
       - run: cargo test --workspace
 
   msrv:
-    name: msrv 1.88 (${{ matrix.os }})
+    name: msrv 1.101 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -94,7 +94,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.101.0
       - run: cargo test --workspace
 
   bench-smoke:
