@@ -244,6 +244,14 @@ fn serve_rejects_incomplete_auth_and_tls_flags() {
     let db = dir.join("sql.db");
     let db = db.to_str().expect("path");
 
+    let output = run(["serve", "--db", db, "--listen", "127.0.0.1:0"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("--auth scram-sha-256 requires"));
+
+    let output = run(["serve", "--db", db, "--listen", "0.0.0.0:0", "--auth", "trust"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("requires a loopback listener"));
+
     // `--auth password` needs a password source.
     let output = run(["serve", "--db", db, "--auth", "password"]);
     assert!(!output.status.success());
@@ -263,7 +271,7 @@ fn serve_rejects_incomplete_auth_and_tls_flags() {
     );
 
     // TLS needs both halves of the key pair.
-    let output = run(["serve", "--db", db, "--tls-cert", "cert.pem"]);
+    let output = run(["serve", "--db", db, "--auth", "trust", "--tls-cert", "cert.pem"]);
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains("must be given together"),
@@ -276,6 +284,8 @@ fn serve_rejects_incomplete_auth_and_tls_flags() {
         "serve",
         "--db",
         db,
+        "--auth",
+        "trust",
         "--tls-client-ca",
         "ca.pem",
         "--tls-client-ocsp-allow-hold",
@@ -338,7 +348,7 @@ fn serve_rejects_incomplete_auth_and_tls_flags() {
     );
 
     // `--require-tls` without a certificate is rejected.
-    let output = run(["serve", "--db", db, "--require-tls"]);
+    let output = run(["serve", "--db", db, "--auth", "trust", "--require-tls"]);
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains("--require-tls needs"),
