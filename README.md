@@ -1,4 +1,19 @@
-# trit-db
+# trit-db · Rust 数据库存储与 SQL 实验
+
+`trit-db` 用来研究两个问题：一串三值数据能压到多小，以及数据缺失时 SQL 应该选中哪些行。可以单独用命令行试打包和查询，也可以从 Rust 项目里使用存储、事务或查询模块。
+
+[快速开始](#快速开始) · [SQL 语法](docs/specs/SQL.md) · [模块分工](#模块分工) · [基准明细](docs/results/BENCH-DASHBOARD.md)
+
+## 存得紧和算得对是两回事
+
+- **存储格式**：五个三值一共有 243 种组合，一个字节能表示 256 种状态，因此 `r3` 可以把五个三值打包到一个字节里。这个比例只算数据本身，文件还要保存块头和校验信息。
+- **查询语义**：例如 `WHERE temperature > 30`，已知 35 的行会被选中，已知 20 的不会。温度为 `NULL` 时，比较结果是未知。它也不会被选中，但把条件取反仍然是未知，不能当成低温。
+- **事务和恢复**：数据页组织存储，日志记录变更，事务决定哪些修改一起提交。SQL 执行器使用这些模块，不代表每张表都会自动压成三值。
+
+在仓库根目录运行 `cargo run -p tritdb -- radix --radix r3 --trits 1000000` 可先试打包。要查语句支持情况，请看 [SQL 执行器](crates/tritdb-sql/src/engine.rs)。这是实验项目，不能按完整 PostgreSQL 的能力来使用。
+
+<details>
+<summary>展开历史性能对比（含未复现项目）</summary>
 
 <!-- BENCH-SUMMARY:BEGIN -->
 ## 性能涨跌看板
@@ -117,7 +132,9 @@ RSS 为进程 footprint（基线约 10 MiB），不是引擎 heap 或峰值；Δ
 完整分层 / 历史 / 建议 / 口径见 [`docs/results/BENCH-DASHBOARD.md`](docs/results/BENCH-DASHBOARD.md)；原始数据在 [`docs/results/bench-runs/`](docs/results/bench-runs/)。逐轮样本 [`bench-samples.csv`](docs/results/bench-samples.csv)；A/B 每对样本 [`bench-ab-samples.csv`](docs/results/bench-ab-samples.csv)。
 <!-- BENCH-SUMMARY:END -->
 
-多进制列存 + 多值语义数据库的 **M0 骨架 + M1 最小 SQL 3VL/分组/JOIN/谓词/CASE 切片**。当前十四个 crate 只做这些事：
+</details>
+
+## 模块分工
 
 1. `tritdb-radix`：三值序列的 3/4/16 进制打包与解包；r3 走 10-bit 查表；逐位往返、非法输入结构化报错。
 2. `tritdb-page`：8 KiB 页 + 头 + CRC32；坏 magic/版本/长度/校验和/半写检测。
@@ -135,7 +152,9 @@ RSS 为进程 footprint（基线约 10 MiB），不是引擎 heap 或峰值；Δ
 13. `tritdb-pgwire`：最小 PostgreSQL wire protocol v3 服务器；`tritdb serve --db <path> [--listen 127.0.0.1:5432]`，支持 startup / 认证（CLI 默认 `--auth scram-sha-256`，请传 `--password-file <path>` 或 `--scram-verifier-file <path>`。容器端口映射和反代部署应配置认证并启用 TLS。仅本地开发可显式使用 `--auth trust`，只允许回环监听，切勿通过代理转发该端口；`password` 走 `AuthenticationCleartextPassword`，`md5` 走 `AuthenticationMD5Password`，`scram-sha-256` 走 SASL `SCRAM-SHA-256`；密码来自 `--password`/`--password-file`，或用 `--scram-verifier-file` 加载持久化的 `SCRAM-SHA-256$...` verifier（`tritdb scram-verifier --password <pwd> --out <file>` 生成，运行期不需要明文密码）；明文连接下 cleartext 密码需显式 `--allow-plaintext-password`）/ `SSLRequest` 协商 TLS（`--tls-cert`/`--tls-key` 用 rustls 握手，证书文件变化时自动重载；`--tls-client-ca` 启用 mTLS 客户端证书校验，`--tls-client-revoked` 支持 X.509 CRL（PEM/DER，验签后按序列号吊销）或 SHA-256 指纹列表，`--tls-client-ocsp` 校验预取的 DER OCSP 响应，`--tls-client-ocsp-url` 在线查询（`http://` 或 `https://`，系统根 + `--tls-client-ocsp-ca`；SHA-1 CertId、16 字节 nonce 并校验回显、响应者证书链/有效期与 `thisUpdate`/`nextUpdate` 校验、60 秒缓存、失败/未命中即拒绝、吊销原因写入日志；响应者证书需带 `id-kp-OCSPSigning` EKU，`--tls-client-ocsp-allow-hold` 放行 `certificateHold`）；`--require-tls` 拒绝明文客户端）/ simple `Query` / 扩展查询（`Parse`/`Bind`/`Describe`/`Execute`/`Close`，参数用 `$n` 占位并在 `Bind` 时替换为字面量）/ `Terminate` / `Sync`；事务状态映射 `BEGIN`/`COMMIT`/`ROLLBACK` 到 `ReadyForQuery` 的 `T`/`E`/`I`；`Describe` 对 SELECT 用 `LIMIT 1` 取样并返回真实 `RowDescription`，非 SELECT 返回 `NoData`；`RowDescription` 按取样值推断真实类型 OID（`int8`=20 / `bool`=16 / 其它 `text`=25），数据默认按文本格式返回，扩展查询 `Bind` 的 result format code 可选二进制（`int8` 8 字节 BE、`bool` 1 字节、`text` UTF-8），简单查询始终文本；`COPY <table> [(cols)] FROM STDIN` / `TO STDOUT` 支持 `text`（`\N` 为 NULL）、`csv` 与 `binary` 三种格式，并接受 `(FORMAT csv|binary, HEADER, DELIMITER ';', NULL 'NULL', QUOTE, ESCAPE, FORCE_NULL (cols|*), FORCE_NOT_NULL (cols|*), ENCODING 'UTF8'|'LATIN1'|'LATIN2'..'LATIN10'|'ISO_8859_5'..'ISO_8859_8'|'WIN1250'..'WIN1258'|'WIN866'|'WIN874'|'ASCII'|'UTF16LE'|'UTF16BE'|'KOI8R'|'KOI8U'|'GBK'|'GB18030'|'BIG5'|'SJIS'|'EUC_JP'|'EUC_KR'|'UHC'（入方向解码、出方向编码，无法表示的字符报错）)` 选项；扩展查询 `Bind` 的 param format code 支持二进制参数（int/bool/float/text/numeric/date/timestamp/uuid）；多线程 accept + 共享 `SqlEngine`（语句在引擎锁上串行化）。
 14. `tritdb-tritvec`：Q 三进制化的地基；`TritVec` 用 `r3` 打包（5 trit/字节）存 K3 向量，提供逐元素 `neg`/`meet`/`join` 与 `any_true`/`all_true`/`unknown_count` 归约；`TritInt` 是平衡三进制（-1/0/+1）整数，`trits`/`from_trits` 覆盖整个 `i64`（41 位），`checked_add/mul/neg` 越界返回 `None`；另有 `TernaryVec`（三值量化的 `quantize`/`dequantize`，BitNet 风格半跨度误差界与饱和语义）、`tally`（`+1/0/-1` 平衡三进制计票）与 `confidence_to_annotation`（模型置信度 `[0,1]` → Ł 注解千分位）。方向与「对模型的利好」见 `docs/VISION-AGENT-QUERY.md`。
 
-**还没有做**：子查询、窗口函数、全局优化器、MVCC、Parquet/Iceberg、主从复制、增量同步、带默认值的非空列迁移、schema 迁移版本历史、OCSP 在线查询与 COPY 自定义选项。不要把这个骨架当成数据库。
+子查询和窗口函数已有部分实现，支持范围取决于具体语句。
+
+**尚未覆盖**：全局优化器、MVCC、Parquet/Iceberg、主从复制、增量同步、带默认值的非空列迁移、schema 迁移版本历史、OCSP 在线查询与 COPY 自定义选项。
 
 
 
