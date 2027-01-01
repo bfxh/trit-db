@@ -1977,4 +1977,3 @@ mod tests {
         assert_eq!(outer.table, "b");
     }
 }
-

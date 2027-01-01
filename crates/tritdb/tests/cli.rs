@@ -248,7 +248,15 @@ fn serve_rejects_incomplete_auth_and_tls_flags() {
     assert!(!output.status.success());
     assert!(stderr(&output).contains("--auth scram-sha-256 requires"));
 
-    let output = run(["serve", "--db", db, "--listen", "0.0.0.0:0", "--auth", "trust"]);
+    let output = run([
+        "serve",
+        "--db",
+        db,
+        "--listen",
+        "0.0.0.0:0",
+        "--auth",
+        "trust",
+    ]);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("requires a loopback listener"));
 
@@ -271,7 +279,15 @@ fn serve_rejects_incomplete_auth_and_tls_flags() {
     );
 
     // TLS needs both halves of the key pair.
-    let output = run(["serve", "--db", db, "--auth", "trust", "--tls-cert", "cert.pem"]);
+    let output = run([
+        "serve",
+        "--db",
+        db,
+        "--auth",
+        "trust",
+        "--tls-cert",
+        "cert.pem",
+    ]);
     assert!(!output.status.success());
     assert!(
         stderr(&output).contains("must be given together"),
